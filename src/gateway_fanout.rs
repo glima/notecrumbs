@@ -100,6 +100,7 @@ async fn gateway_app(prefix: &str, net: &Net) -> Notecrumbs {
         db_dir,
         relays: urls.clone(),
         users: vec![],
+        owner_only: false,
     });
     let keys = Keys::generate();
     let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();

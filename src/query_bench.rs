@@ -550,6 +550,7 @@ fn query_bench() {
         db_dir: ".".into(),
         relays: vec![],
         users: users.to_vec(),
+        owner_only: false,
     };
     let runs: Vec<()> = vec![(); 10];
     time_each(

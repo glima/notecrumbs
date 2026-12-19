@@ -8,7 +8,8 @@
 //!   shape) can name users whose notes are also synced and served under
 //!   `/<name>/…` permalinks.
 //! - **personal**: hosts a single user's notes (`--npub`) at prefix-less
-//!   permalinks and never fetches on request.
+//!   permalinks and never fetches on request. `--owner-only` narrows it to
+//!   the owner's own posts: nobody else's notes or profiles get a page.
 //!
 //! Both modes share one registry of [`IndexedUser`]s; personal mode is simply
 //! a registry of one user with no name.
@@ -18,6 +19,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use nostr_sdk::prelude::{FromBech32, PublicKey};
+use nostrdb::Note;
+
+use crate::index_page;
 
 const DEFAULT_BASE_URL: &str = "https://damus.io";
 const DEFAULT_RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nostr.wine", "wss://nos.lol"];
@@ -66,6 +70,9 @@ pub struct Config {
     pub relays: Vec<String>,
     /// Personal: exactly the owner. Gateway: the entries of `--users`, if any.
     pub users: Vec<IndexedUser>,
+    /// Personal mode's `--owner-only`: the owner's posts are the only pages
+    /// (see [`Config::serves_note`]). Always false in gateway mode.
+    pub owner_only: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -78,6 +85,15 @@ struct Cli {
     /// The owner's pubkey (npub or hex). Required in personal mode.
     #[arg(long, env = "NOTECRUMBS_NPUB")]
     npub: Option<String>,
+
+    /// Serve only the owner's own posts: no page for anyone else's notes or
+    /// profiles, nor for the owner's replies. Personal mode only.
+    #[arg(
+        long,
+        env = "NOTECRUMBS_OWNER_ONLY",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    owner_only: bool,
 
     /// NIP-05 nostr.json file naming indexed users. Gateway mode only.
     #[arg(long, env = "NOTECRUMBS_USERS")]
@@ -149,6 +165,9 @@ impl Config {
                         "--npub is only valid in personal mode (gateway users come from --users)",
                     ));
                 }
+                if cli.owner_only {
+                    return Err(err("--owner-only is only valid in personal mode"));
+                }
                 match &cli.users {
                     Some(path) => load_users_file(path)?,
                     None => Vec::new(),
@@ -182,6 +201,7 @@ impl Config {
             db_dir: cli.db_dir,
             relays,
             users,
+            owner_only: cli.owner_only,
         })
     }
 }
@@ -248,6 +268,34 @@ impl Config {
     /// or mention the owner). Gateway mode indexes everything.
     pub fn noindex(&self, author: &[u8; 32]) -> bool {
         self.owner().is_some_and(|owner| &owner.pubkey != author)
+    }
+
+    /// The owner, when `--owner-only` makes their posts the only pages.
+    fn sole_author(&self) -> Option<&IndexedUser> {
+        self.owner().filter(|_| self.owner_only)
+    }
+
+    /// Whether `note` may have a page on this site, and so be linked to.
+    /// Any note may, unless `--owner-only` is set: then only the owner's
+    /// posts ([`index_page::is_post`]), which leaves out their replies.
+    ///
+    /// This is about whose notes the site shows, not about what nostrdb
+    /// holds: personal mode still 404s a note it hasn't synced.
+    pub fn serves_note(&self, note: &Note) -> bool {
+        match self.sole_author() {
+            Some(owner) => &owner.pubkey == note.pubkey() && index_page::is_post(note),
+            None => true,
+        }
+    }
+
+    /// Whether `pubkey`'s profile may have a page on this site, and so be
+    /// linked to. Anyone's may, unless `--owner-only` is set: then only the
+    /// owner's, which is the index.
+    pub fn serves_profile(&self, pubkey: &[u8; 32]) -> bool {
+        match self.sole_author() {
+            Some(owner) => &owner.pubkey == pubkey,
+            None => true,
+        }
     }
 }
 
@@ -373,6 +421,7 @@ mod tests {
                     "wss://nos.lol".to_string(),
                 ],
                 users: vec![],
+                owner_only: false,
             }
         );
         assert!(cfg.fetch_on_demand());
@@ -452,6 +501,26 @@ mod tests {
     #[test]
     fn gateway_mode_rejects_npub() {
         let e = parse(&["notecrumbs", "--npub", JB55_HEX]).unwrap_err();
+        assert!(e.contains("personal"), "{e}");
+    }
+
+    /// `--owner-only` leaves the owner's as the only profile with a page,
+    /// and belongs to personal mode alone.
+    #[test]
+    fn owner_only_is_a_personal_mode_flag() {
+        let personal = ["notecrumbs", "--mode", "personal", "--npub", JB55_HEX];
+        let stranger = [7u8; 32];
+
+        let cfg = parse(&personal).unwrap();
+        assert!(!cfg.owner_only);
+        assert!(cfg.serves_profile(&jb55_bytes()) && cfg.serves_profile(&stranger));
+
+        let cfg = parse(&[&personal[..], &["--owner-only"]].concat()).unwrap();
+        assert!(cfg.owner_only);
+        assert!(cfg.serves_profile(&jb55_bytes()));
+        assert!(!cfg.serves_profile(&stranger));
+
+        let e = parse(&["notecrumbs", "--owner-only"]).unwrap_err();
         assert!(e.contains("personal"), "{e}");
     }
 

@@ -683,7 +683,7 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
     // render_data is always returned, it just might be empty
     let mut render_data = {
         let txn = Transaction::new(&app.ndb)?;
-        match render::get_render_data(&app.ndb, &txn, &nip19) {
+        let render_data = match render::get_render_data(&app.ndb, &txn, &nip19) {
             Err(_err) => {
                 return Ok(Response::builder()
                     .status(StatusCode::BAD_REQUEST)
@@ -692,7 +692,16 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
                     )))?);
             }
             Ok(render_data) => render_data,
+        };
+        // `--owner-only`: nobody else's notes or profiles have a page here,
+        // as HTML, image or JSON, and neither do the owner's replies.
+        if !html::serves_nip19(&app.config, &app.ndb, &txn, &nip19) {
+            return match render_data {
+                RenderData::Note(_) => note_not_found(),
+                RenderData::Profile(_) => Ok(html::profile_not_found()?),
+            };
         }
+        render_data
     };
 
     // Personal mode: the owner's profile is `/` and their notes live at
@@ -819,6 +828,10 @@ async fn serve_permalink(
         let Ok(note) = app.ndb.get_note_by_key(&txn, key) else {
             return note_not_found().map(Some);
         };
+        // `--owner-only`: the owner's replies have permalinks but no page.
+        if !app.config.serves_note(&note) {
+            return note_not_found().map(Some);
+        }
 
         let profile_rd = match app.ndb.get_profilekey_by_pubkey(&txn, &user.pubkey) {
             Ok(profile_key) => ProfileRenderData::Profile(profile_key),
@@ -1551,6 +1564,7 @@ mod tests {
             db_dir,
             relays: vec!["wss://relay.invalid".to_string()],
             users,
+            owner_only: false,
         });
 
         let keys = Keys::generate();
@@ -2820,6 +2834,296 @@ mod tests {
             0,
             "personal mode fetched on request"
         );
+    }
+
+    // ---- personal mode with --owner-only ----
+
+    /// A personal app for a random owner, with `--owner-only` set or not.
+    async fn personal_app(prefix: &str, owner_only: bool) -> (Notecrumbs, Keys) {
+        let (mut app, owner) = personal_app_with_owner(prefix).await;
+        app.config = Arc::new(Config {
+            owner_only,
+            ..(*app.config).clone()
+        });
+        (app, owner)
+    }
+
+    /// What [`seed_quoter`] stored, as the tests name it.
+    struct Quoter {
+        stranger: Keys,
+        /// The stranger's note and article, which `quoter` quotes.
+        stranger_note: Event,
+        stranger_article_naddr: String,
+        /// The owner's plain post, which `quoter` also quotes.
+        post: Event,
+        /// The owner's post that mentions the stranger and quotes all three.
+        quoter: Event,
+        /// The owner's reply to the stranger's note.
+        reply: Event,
+    }
+
+    /// Store an owner whose bio and one post reach outside their own posts:
+    /// the bio mentions a stranger, and `quoter` mentions the stranger and
+    /// quotes their note, their article and the owner's own `post`. The
+    /// owner also replies to the stranger, and the stranger to `quoter`.
+    async fn seed_quoter(app: &Notecrumbs, owner: &Keys) -> Quoter {
+        let stranger = Keys::generate();
+        let stranger_npub = stranger.public_key().to_bech32().unwrap();
+        let at = |hours: u64| Timestamp::from(NOON_JAN_1_2024 + hours * 3600);
+
+        let owner_profile = EventBuilder::metadata(
+            &Metadata::new()
+                .name("owner")
+                .about(format!("friends with nostr:{stranger_npub}")),
+        )
+        .sign_with_keys(owner)
+        .expect("sign owner metadata");
+        let stranger_profile = EventBuilder::metadata(&Metadata::new().name("stranger"))
+            .sign_with_keys(&stranger)
+            .expect("sign stranger metadata");
+        let stranger_note = sign_note(&stranger, "note by the stranger", NOON_JAN_1_2024);
+        let stranger_article = EventBuilder::long_form_text_note("article by the stranger")
+            .tag(Tag::identifier("their-article"))
+            .tag(Tag::parse(["title", "Their Article"]).unwrap())
+            .custom_created_at(at(1))
+            .sign_with_keys(&stranger)
+            .expect("sign stranger article");
+        let stranger_article_naddr = Nip19Coordinate::new(
+            Coordinate::new(Kind::LongFormTextNote, stranger.public_key())
+                .identifier("their-article"),
+            [],
+        )
+        .to_bech32()
+        .unwrap();
+        let post = sign_note(owner, "a plain post", NOON_JAN_1_2024 + 2 * 3600);
+        let quoter = EventBuilder::text_note(format!(
+            "quoting nostr:{stranger_npub} nostr:{} nostr:{} nostr:{stranger_article_naddr}",
+            Nip19Event::new(stranger_note.id).to_bech32().unwrap(),
+            post.id.to_bech32().unwrap(),
+        ))
+        .tag(Tag::parse(["q", &stranger_note.id.to_hex()]).unwrap())
+        .custom_created_at(at(3))
+        .sign_with_keys(owner)
+        .expect("sign quoter");
+        let reply = EventBuilder::text_note("an owner reply")
+            .tag(Tag::parse(["e", &stranger_note.id.to_hex(), "", "root"]).unwrap())
+            .custom_created_at(at(4))
+            .sign_with_keys(owner)
+            .expect("sign owner reply");
+        let stranger_reply = EventBuilder::text_note("a stranger replies")
+            .tag(Tag::parse(["e", &quoter.id.to_hex(), "", "root"]).unwrap())
+            .custom_created_at(at(5))
+            .sign_with_keys(&stranger)
+            .expect("sign stranger reply");
+
+        for event in [
+            &owner_profile,
+            &stranger_profile,
+            &stranger_note,
+            &stranger_article,
+            &post,
+            &quoter,
+            &reply,
+            &stranger_reply,
+        ] {
+            ingest(app, event).await;
+        }
+        Quoter {
+            stranger,
+            stranger_note,
+            stranger_article_naddr,
+            post,
+            quoter,
+            reply,
+        }
+    }
+
+    /// The on-site links (`href`) in a page, as request targets.
+    fn site_links(body: &str) -> Vec<String> {
+        body.split(r#"href=""#)
+            .skip(1)
+            .filter_map(|rest| {
+                let href = rest.split('"').next()?;
+                let href = href.strip_prefix("https://example.com").unwrap_or(href);
+                href.starts_with('/').then(|| href.replace("&amp;", "&"))
+            })
+            .collect()
+    }
+
+    /// With `--owner-only` the owner's posts are the only pages: nobody
+    /// else's notes or profiles answer, the owner's replies don't either,
+    /// and no page links to any of them, while the posts still show what
+    /// they quote and mention.
+    #[tokio::test]
+    async fn owner_only_serves_and_links_only_the_owners_posts() {
+        let (app, owner) = personal_app("owner-only", true).await;
+        let seeded = seed_quoter(&app, &owner).await;
+        let nevent = |event: &Event| Nip19Event::new(event.id).to_bech32().unwrap();
+        let stranger_npub = seeded.stranger.public_key().to_bech32().unwrap();
+        let post_path = stored_permalink(&app, &seeded.post, None);
+        let quoter_path = stored_permalink(&app, &seeded.quoter, None);
+
+        // Other people's notes and profiles, and the owner's reply: gone in
+        // every form, by bech32 and by permalink.
+        let stranger_note = nevent(&seeded.stranger_note);
+        let reply = nevent(&seeded.reply);
+        let reply_permalink = permalink::encode_path(&stored_permalink(&app, &seeded.reply, None));
+        for path in [
+            format!("/{stranger_note}"),
+            format!("/{stranger_note}.png"),
+            format!("/{stranger_note}.json"),
+            format!("/{stranger_npub}"),
+            format!("/{stranger_npub}.png"),
+            format!("/{}", seeded.stranger_article_naddr),
+            format!("/{reply}"),
+            format!("/{reply}.json"),
+            reply_permalink.clone(),
+            format!("{reply_permalink}.png"),
+        ] {
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // The owner's own are where they were.
+        let owner_npub = owner.public_key().to_bech32().unwrap();
+        for (path, to) in [
+            (format!("/{owner_npub}"), "/"),
+            (format!("/{}", nevent(&seeded.post)), post_path.as_str()),
+        ] {
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+            assert_eq!(location(&resp), to);
+        }
+        for path in [
+            format!("/{owner_npub}.png"),
+            format!("/{}.json", nevent(&seeded.post)),
+            format!("{post_path}.png"),
+        ] {
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+
+        // The quoting post shows all it quotes and mentions. Only the
+        // owner's own post is a link.
+        let resp = serve_path(&app, &quoter_path).await.expect("quoter");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page = body_string(resp).await;
+        for shown in ["note by the stranger", "Their Article", "a plain post"] {
+            assert!(page.contains(shown), "{shown}");
+        }
+        assert!(page.contains(r#"<div class="damus-embedded-quote">"#));
+        assert!(page.contains(r#"<div class="damus-embedded-quote damus-embedded-quote-article">"#));
+        assert!(page.contains(&format!(
+            r#"<a href="/{}" class="damus-embedded-quote">"#,
+            seeded.post.id.to_bech32().unwrap()
+        )));
+        assert!(page.contains(r#"<span class="damus-mention-chip">"#));
+        assert!(page.contains("<span>stranger</span>"));
+        // Nothing hangs under it.
+        assert!(!page.contains("damus-replies") && !page.contains("a stranger replies"));
+
+        // Nor does the bio link the stranger.
+        let index = body_string(serve_path(&app, "/").await.expect("/")).await;
+        assert!(index.contains(
+            r#"<p class="nc-masthead-about">friends with <span class="damus-mention-chip">"#
+        ));
+
+        // Every link on every page reachable from the index answers.
+        let mut queue = vec![("/".to_string(), "the start".to_string())];
+        let mut seen = std::collections::HashSet::from(["/".to_string()]);
+        while let Some((target, from)) = queue.pop() {
+            let mut at = target.clone();
+            let mut resp = serve_path(&app, &at).await.expect("response");
+            for _ in 0..5 {
+                if resp.status() != StatusCode::MOVED_PERMANENTLY {
+                    break;
+                }
+                at = location(&resp).to_string();
+                resp = serve_path(&app, &at).await.expect("response");
+            }
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{target}, linked from {from}"
+            );
+            let is_page = resp.headers()[header::CONTENT_TYPE] == "text/html";
+            if !is_page {
+                continue;
+            }
+            for link in site_links(&body_string(resp).await) {
+                if seen.insert(link.clone()) {
+                    queue.push((link, target.clone()));
+                }
+            }
+        }
+        for path in [&post_path, &quoter_path] {
+            assert!(seen.contains(&permalink::encode_path(path)), "{path}");
+        }
+
+        // The feeds link out no more than the pages do. (An entry's title
+        // is the note's text, mentions and all.)
+        let atom = body_string(serve_path(&app, "/feed.xml").await.expect("feed.xml")).await;
+        assert!(atom.contains("&lt;span&gt;stranger&lt;/span&gt;"), "{atom}");
+        assert!(!atom.contains("&lt;a "), "{atom}");
+        let feed = body_json(serve_path(&app, "/feed.json").await.expect("feed.json")).await;
+        let item = &feed["items"][0];
+        assert_eq!(item["_nostr"]["event"]["id"], seeded.quoter.id.to_hex());
+        assert!(!item["content_html"].as_str().unwrap().contains("<a "));
+        let mentions: Vec<(&str, bool)> = item["_nostr"]["blocks"]
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .filter(|block| block.get("mention").is_some())
+            .map(|block| (block["type"].as_str().unwrap(), block.get("href").is_some()))
+            .collect();
+        assert_eq!(
+            mentions,
+            [
+                ("profile", false),
+                ("note", false),
+                ("note", true),
+                ("addr", false)
+            ]
+        );
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    /// Without the flag personal mode serves whatever it synced, and links
+    /// to it, as before.
+    #[tokio::test]
+    async fn personal_without_owner_only_serves_what_it_synced() {
+        let (app, owner) = personal_app("not-owner-only", false).await;
+        let seeded = seed_quoter(&app, &owner).await;
+        let stranger_npub = seeded.stranger.public_key().to_bech32().unwrap();
+
+        for path in [
+            format!(
+                "/{}",
+                Nip19Event::new(seeded.stranger_note.id)
+                    .to_bech32()
+                    .unwrap()
+            ),
+            format!("/{stranger_npub}"),
+            format!("/{}", seeded.stranger_article_naddr),
+            permalink::encode_path(&stored_permalink(&app, &seeded.reply, None)),
+        ] {
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+
+        let quoter_path = stored_permalink(&app, &seeded.quoter, None);
+        let page = body_string(serve_path(&app, &quoter_path).await.expect("quoter")).await;
+        // All three quotes are links, as is the mention, and replies show.
+        assert_eq!(
+            page.matches(r#"" class="damus-embedded-quote">"#).count(),
+            2
+        );
+        assert!(page.contains(r#"" class="damus-embedded-quote damus-embedded-quote-article">"#));
+        assert!(!page.contains(r#"<div class="damus-embedded-quote">"#));
+        assert!(page.contains(&format!(
+            r#"<a class="damus-mention-chip" href="/{stranger_npub}">"#
+        )));
+        assert!(page.contains("damus-replies") && page.contains("a stranger replies"));
     }
 
     /// Walking `?before=` links from `/` over the HTTP routes visits every

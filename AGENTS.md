@@ -6,6 +6,7 @@
 - Static assets (fonts, default profile picture) are loaded from the repo root, so run binaries from this directory.
 - Two modes (`src/config.rs`, clap): **gateway** (default, fetches any note on request; optional `--users nostr.json` indexes named users under `/<name>/…`) and **personal** (`--mode personal --npub …`, one owner at prefix-less URLs). Both share one `Config::users` registry of `IndexedUser`s.
 - Personal mode **never fetches on request**: `Config::fetch_on_demand()` is false, and anything not already in nostrdb 404s. Its data arrives only through sync.
+- `--owner-only` (personal mode) leaves the owner's posts as the only pages. One rule decides both what the router answers and what a page may link to: `Config::serves_note` / `serves_profile`, and `html::serves_nip19` for a bech32. Route every new link to a note or profile through it; `owner_only_serves_and_links_only_the_owners_posts` crawls the site and fails on a link that 404s.
 - Index-mode modules:
   - `index_sync.rs`: live subscriptions + NIP-77 negentropy history on a `nostrdb_net::relay::sync::Session`, with a capped plain-`REQ` fallback (`relay_req.rs`) for relays without negentropy.
   - `backfill.rs`: parents, quotes and author profiles of synced notes, over its own connections.
@@ -19,7 +20,7 @@
 ## Environment & Tooling
 - Requires a Rust toolchain with Skia prerequisites installed (`clang`, `cmake`, Python, build essentials).
 - `nostrdb` stores data in `--db-dir` (`NOTECRUMBS_DB_DIR`, default `.`). Tests put theirs under `target/test-dbs/`.
-- Flags all have env equivalents: `--mode`/`NOTECRUMBS_MODE`, `--npub`/`NOTECRUMBS_NPUB`, `--users`/`NOTECRUMBS_USERS`, `--base-url`/`NOTECRUMBS_BASE_URL` (canonical/OG/feed/sitemap origin, default `https://damus.io`), `--bind`/`NOTECRUMBS_BIND` (default `0.0.0.0:3000`), `--relay`/`NOTECRUMBS_RELAYS` (comma-separated).
+- Flags all have env equivalents: `--mode`/`NOTECRUMBS_MODE`, `--npub`/`NOTECRUMBS_NPUB`, `--owner-only`/`NOTECRUMBS_OWNER_ONLY`, `--users`/`NOTECRUMBS_USERS`, `--base-url`/`NOTECRUMBS_BASE_URL` (canonical/OG/feed/sitemap origin, default `https://damus.io`), `--bind`/`NOTECRUMBS_BIND` (default `0.0.0.0:3000`), `--relay`/`NOTECRUMBS_RELAYS` (comma-separated).
 - `TIMEOUT_MS` environment variable tunes remote fetch waits (default 2000 ms).
 
 ## Workflow Notes

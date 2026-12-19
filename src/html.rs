@@ -4,7 +4,8 @@ use crate::{
     config::{Config, IndexedUser},
     index_page, permalink,
     render::{
-        NoteAndProfileRenderData, ProfileRenderData, HOME_FEED_LIMIT, PROFILE_FEED_RECENT_LIMIT,
+        self, NoteAndProfileRenderData, ProfileRenderData, RenderData, HOME_FEED_LIMIT,
+        PROFILE_FEED_RECENT_LIMIT,
     },
     Notecrumbs,
 };
@@ -359,7 +360,8 @@ pub fn serve_note_json(
 ///   `picture`; a note has `id` (hex). `href` is the absolute URL this
 ///   notecrumbs serves the mention at (a profile's page, a note's permalink
 ///   or bech32 page), present only when it will serve it: personal mode
-///   never fetches, so there it is omitted for what nostrdb doesn't have.
+///   never fetches, so there it is omitted for what nostrdb doesn't have,
+///   and with `--owner-only` for everything but the owner and their posts.
 ///
 /// A note nostrdb has no blocks for is one text block of its content.
 /// Everything comes from nostrdb; nothing is fetched.
@@ -455,9 +457,10 @@ fn write_profile_mention(
         out.extend_from_slice(b",\"picture\":");
         serde_json::to_writer(&mut *out, picture)?;
     }
-    let served = app.config.fetch_on_demand()
-        || record.is_some()
-        || app.config.user_by_pubkey(pubkey).is_some();
+    let served = app.config.serves_profile(pubkey)
+        && (app.config.fetch_on_demand()
+            || record.is_some()
+            || app.config.user_by_pubkey(pubkey).is_some());
     if served {
         write_href(out, &profile_canonical_url(app, pubkey))?;
     }
@@ -476,7 +479,10 @@ fn write_note_mention(
 ) -> Result<(), Error> {
     write!(out, ",\"type\":\"note\",\"id\":\"{}\"", hex::encode(id))?;
     match app.ndb.get_note_by_id(txn, id) {
-        Ok(quoted) => write_href(out, &canonical_url(&app.config, &quoted)),
+        Ok(quoted) if app.config.serves_note(&quoted) => {
+            write_href(out, &canonical_url(&app.config, &quoted))
+        }
+        Ok(_) => Ok(()),
         Err(_) if app.config.fetch_on_demand() => {
             write_href(out, &format!("{}/{bech32}", app.config.base_url))
         }
@@ -533,13 +539,15 @@ fn get_profile_display_name<'a>(record: Option<&ProfileRecord<'a>>) -> Option<&'
 
 /// Render `note`'s blocks as HTML into `body`. Mention links are
 /// `{link_base}/{bech32}`: site-relative with an empty `link_base`, absolute
-/// with the site's base URL (for feeds read off-site).
+/// with the site's base URL (for feeds read off-site). A mention of
+/// something this site has no page for ([`serves_nip19`]) is not a link.
 pub fn render_note_content(
     body: &mut Vec<u8>,
     note: &Note,
     blocks: &Blocks,
     ndb: &Ndb,
     txn: &Transaction,
+    config: &Config,
     link_base: &str,
 ) {
     for block in blocks.iter(note) {
@@ -587,21 +595,26 @@ pub fn render_note_content(
 
                 if let Some(pk) = pubkey {
                     // Profile/pubkey mentions: a chip with their avatar and name
-                    let chip = profile_chip_html(ndb, txn, pk, block.as_str(), link_base);
+                    let chip = profile_chip_html(ndb, txn, config, pk, block.as_str(), link_base);
                     let _ = write!(body, "{chip}");
                 } else {
                     match mention {
                         // Event/note mentions: skip inline rendering (shown as embedded quotes)
                         Mention::Event(_) | Mention::Note(_) => {}
 
-                        // Other mentions: link with abbreviated bech32
+                        // Other mentions: the abbreviated bech32, linked
+                        // when it has a page here
                         _ => {
-                            let _ = write!(
-                                body,
-                                r#"<a href="{link_base}/{bech32}">{abbrev}</a>"#,
-                                bech32 = block.as_str(),
-                                abbrev = abbrev_str(block.as_str())
-                            );
+                            let bech32 = block.as_str();
+                            let abbrev = abbrev_str(bech32);
+                            let served = !config.owner_only
+                                || Nip19::from_bech32(bech32)
+                                    .is_ok_and(|nip19| serves_nip19(config, ndb, txn, &nip19));
+                            let _ = if served {
+                                write!(body, r#"<a href="{link_base}/{bech32}">{abbrev}</a>"#)
+                            } else {
+                                write!(body, "{abbrev}")
+                            };
                         }
                     }
                 }
@@ -950,8 +963,15 @@ fn build_quote_link(quote_ref: &QuoteRef) -> String {
     "#".to_string()
 }
 
-/// Builds embedded quote HTML for referenced events.
-fn build_embedded_quotes_html(ndb: &Ndb, txn: &Transaction, quote_refs: &[QuoteRef]) -> String {
+/// Builds embedded quote HTML for referenced events. A quoted note this site
+/// has a page for ([`Config::serves_note`]) is a link to it; any other is
+/// shown the same, but leads nowhere.
+fn build_embedded_quotes_html(
+    ndb: &Ndb,
+    txn: &Transaction,
+    config: &Config,
+    quote_refs: &[QuoteRef],
+) -> String {
     use nostrdb::NoteReply;
 
     if quote_refs.is_empty() {
@@ -1152,17 +1172,22 @@ fn build_embedded_quotes_html(ndb: &Ndb, txn: &Transaction, quote_refs: &[QuoteR
             };
         let content_html = html_escape::encode_text(&content_preview).replace("\n", " ");
 
-        // Build link to quoted note
-        let link = build_quote_link(quote_ref);
+        // Link to the quoted note, when it has a page here
+        let link = config
+            .serves_note(&quoted_note)
+            .then(|| build_quote_link(quote_ref));
 
         // For articles, use card layout; for other types, use regular content layout
         let body_html = if let Some(card) = article_card {
             card
         } else {
-            let show_more = if is_truncated {
-                r#" <span class="damus-embedded-quote-showmore">Show more</span>"#
-            } else {
-                ""
+            // "Show more" promises the rest behind the link.
+            let show_more = match (is_truncated, &link) {
+                (true, Some(_)) => {
+                    r#" <span class="damus-embedded-quote-showmore">Show more</span>"#
+                }
+                (true, None) => "…",
+                (false, _) => "",
             };
             format!(
                 r#"<div class="damus-embedded-quote-content{class}">{content}{showmore}</div>"#,
@@ -1172,9 +1197,19 @@ fn build_embedded_quotes_html(ndb: &Ndb, txn: &Transaction, quote_refs: &[QuoteR
             )
         };
 
+        let (open_tag, close_tag) = match &link {
+            Some(link) => (
+                format!(r#"<a href="{link}" class="damus-embedded-quote{content_class}">"#),
+                "</a>",
+            ),
+            None => (
+                format!(r#"<div class="damus-embedded-quote{content_class}">"#),
+                "</div>",
+            ),
+        };
         let _ = write!(
             quotes_html,
-            r#"<a href="{link}" class="damus-embedded-quote{content_class}">
+            r#"{open_tag}
                 <div class="damus-embedded-quote-header">
                     {pfp}
                     <span class="damus-embedded-quote-author">{name}</span>{username}
@@ -1183,9 +1218,7 @@ fn build_embedded_quotes_html(ndb: &Ndb, txn: &Transaction, quote_refs: &[QuoteR
                 </div>
                 {reply}
                 {body}
-            </a>"#,
-            link = link,
-            content_class = content_class,
+            {close_tag}"#,
             pfp = pfp_html,
             name = display_name_html,
             username = username_html,
@@ -1503,7 +1536,7 @@ fn build_note_content_html(
         .and_then(|nk| app.ndb.get_blocks_by_key(txn, nk).ok());
 
     if let Some(ref blocks) = blocks {
-        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn, "");
+        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn, &app.config, "");
     } else {
         let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
     }
@@ -1522,11 +1555,18 @@ fn build_note_content_html(
     let note_id = nevent.to_bech32().unwrap();
 
     let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
-    let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
+    let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &app.config, &quote_refs);
     let parent_info = get_parent_note_info(&app.ndb, txn, note, base_url);
     let is_root = parent_info.is_none();
     let stats_html = build_note_stats_html(&app.ndb, txn, note, is_root);
-    let replies_html = build_replies_html(app, txn, note, base_url);
+    // `--owner-only` shows the owner's posts and nothing under them:
+    // replies are other people's notes, or the owner's replies, and neither
+    // has a page.
+    let replies_html = if app.config.owner_only {
+        String::new()
+    } else {
+        build_replies_html(app, txn, note, base_url)
+    };
 
     match parent_info {
         Some(parent) => {
@@ -2040,7 +2080,8 @@ fn pfp_url_attr(profile: Option<NdbProfile<'_>>, base_url: &str) -> String {
     html_escape::encode_double_quoted_attribute(&pfp_url_raw).into_owned()
 }
 
-fn profile_not_found() -> Result<http::Response<http_body_util::Full<bytes::Bytes>>, http::Error> {
+pub(crate) fn profile_not_found(
+) -> Result<http::Response<http_body_util::Full<bytes::Bytes>>, http::Error> {
     let mut data = Vec::new();
     let _ = write!(data, "Profile not found :(");
     Response::builder()
@@ -2116,7 +2157,7 @@ fn stored_relay_entries(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32]) -> Vec<
 /// `@name`, anything else as its abbreviated bech32). nostrdb only parses
 /// note content into blocks, so this scans for the `nostr:` prefix itself.
 /// Text that merely looks like a mention but doesn't decode stays text.
-fn about_html(ndb: &Ndb, txn: &Transaction, about: &str) -> String {
+fn about_html(ndb: &Ndb, txn: &Transaction, config: &Config, about: &str) -> String {
     fn push_text(out: &mut String, text: &str) {
         out.push_str(&html_escape::encode_text(text).replace('\n', "<br/>"));
     }
@@ -2131,7 +2172,7 @@ fn about_html(ndb: &Ndb, txn: &Transaction, about: &str) -> String {
             .find(|c: char| !c.is_ascii_alphanumeric())
             .unwrap_or(tail.len());
         let bech32 = &tail[..len];
-        match mention_link_html(ndb, txn, bech32) {
+        match mention_link_html(ndb, txn, config, bech32) {
             Some(link) => {
                 out.push_str(&link);
                 rest = &tail[len..];
@@ -2146,31 +2187,42 @@ fn about_html(ndb: &Ndb, txn: &Transaction, about: &str) -> String {
     out
 }
 
-/// A site-relative link for one bech32 mention, or `None` if it doesn't
-/// decode. A profile is a chip: their avatar and display name from nostrdb
-/// (else the bundled avatar and abbreviated bech32). Anything else is a
-/// plain link with its abbreviated bech32.
-fn mention_link_html(ndb: &Ndb, txn: &Transaction, bech32: &str) -> Option<String> {
-    let pubkey = match Nip19::from_bech32(bech32).ok()? {
+/// One bech32 mention as HTML, or `None` if it doesn't decode. A profile is
+/// a chip: their avatar and display name from nostrdb (else the bundled
+/// avatar and abbreviated bech32). Anything else is its abbreviated bech32.
+/// Either is a site-relative link when it has a page here
+/// ([`serves_nip19`]).
+fn mention_link_html(
+    ndb: &Ndb,
+    txn: &Transaction,
+    config: &Config,
+    bech32: &str,
+) -> Option<String> {
+    let nip19 = Nip19::from_bech32(bech32).ok()?;
+    let pubkey = match &nip19 {
         Nip19::Pubkey(pk) => pk.to_bytes(),
         Nip19::Profile(profile) => profile.public_key.to_bytes(),
         Nip19::Secret(_) => return None,
         _ => {
-            return Some(format!(
-                r#"<a href="/{bech32}">{}</a>"#,
-                html_escape::encode_text(&abbrev_str(bech32))
-            ))
+            let abbrev = html_escape::encode_text(&abbrev_str(bech32)).into_owned();
+            return Some(if serves_nip19(config, ndb, txn, &nip19) {
+                format!(r#"<a href="/{bech32}">{abbrev}</a>"#)
+            } else {
+                abbrev
+            });
         }
     };
-    Some(profile_chip_html(ndb, txn, &pubkey, bech32, ""))
+    Some(profile_chip_html(ndb, txn, config, &pubkey, bech32, ""))
 }
 
-/// A profile mention as a chip linking to `{link_base}/{bech32}`: the
-/// person's avatar and display name from nostrdb, else the bundled avatar
-/// and the abbreviated bech32. Used for mentions in notes and in bios.
+/// A profile mention as a chip: the person's avatar and display name from
+/// nostrdb, else the bundled avatar and the abbreviated bech32. It links to
+/// `{link_base}/{bech32}` when their profile has a page here
+/// ([`Config::serves_profile`]). Used for mentions in notes and in bios.
 fn profile_chip_html(
     ndb: &Ndb,
     txn: &Transaction,
+    config: &Config,
     pubkey: &[u8; 32],
     bech32: &str,
     link_base: &str,
@@ -2187,17 +2239,25 @@ fn profile_chip_html(
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .unwrap_or(&default_picture);
-    format!(
-        r#"<a class="damus-mention-chip" href="{href}"><img src="{picture}" alt="" width="20" height="20" /><span>{name}</span></a>"#,
-        href = html_escape::encode_double_quoted_attribute(&format!("{link_base}/{bech32}")),
+    let inner = format!(
+        r#"<img src="{picture}" alt="" width="20" height="20" /><span>{name}</span>"#,
         picture = html_escape::encode_double_quoted_attribute(picture),
         name = html_escape::encode_text(&name),
-    )
+    );
+    if config.serves_profile(pubkey) {
+        format!(
+            r#"<a class="damus-mention-chip" href="{href}">{inner}</a>"#,
+            href = html_escape::encode_double_quoted_attribute(&format!("{link_base}/{bech32}")),
+        )
+    } else {
+        format!(r#"<span class="damus-mention-chip">{inner}</span>"#)
+    }
 }
 
 fn build_profile_card_html(
     ndb: &Ndb,
     txn: &Transaction,
+    config: &Config,
     profile: Option<NdbProfile<'_>>,
     pubkey: &[u8; 32],
 ) -> String {
@@ -2314,7 +2374,7 @@ fn build_profile_card_html(
     let about_html = if text.about.is_empty() {
         String::new()
     } else {
-        let about_text = about_html(ndb, txn, text.about);
+        let about_text = about_html(ndb, txn, config, text.about);
         format!(r#"<p class="damus-profile-about">{}</p>"#, about_text)
     };
 
@@ -2384,7 +2444,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=23\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=24\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2433,7 +2493,7 @@ pub fn serve_profile_html(
     let pubkey = profile_note.pubkey();
     let base_url = app.config.base_url.clone();
 
-    let card_html = build_profile_card_html(&app.ndb, &txn, profile_data, pubkey);
+    let card_html = build_profile_card_html(&app.ndb, &txn, &app.config, profile_data, pubkey);
 
     let mut recent_notes_html = String::new();
 
@@ -2628,7 +2688,7 @@ pub fn serve_index_html(
     let owner = OwnerSite::lookup(app, &txn).filter(|owner| owner.user.pubkey == user.pubkey);
     let header_html = match &owner {
         Some(owner) => build_owner_masthead_html(app, &txn, owner),
-        None => build_profile_card_html(&app.ndb, &txn, profile, &user.pubkey),
+        None => build_profile_card_html(&app.ndb, &txn, &app.config, profile, &user.pubkey),
     };
 
     let page = index_page::index_page(&app.ndb, &txn, &user.pubkey, before);
@@ -3052,7 +3112,7 @@ fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerS
     } else {
         format!(
             r#"<p class="nc-masthead-about">{}</p>"#,
-            about_html(&app.ndb, txn, owner.text.about)
+            about_html(&app.ndb, txn, &app.config, owner.text.about)
         )
     };
 
@@ -3217,13 +3277,21 @@ fn render_shell_body(
 /// nostrdb has them, else the escaped content. Mention links are
 /// `{link_base}/npub1…`: pass `""` for site-relative links on our own
 /// pages, the base URL for feeds.
-pub(crate) fn note_body_html(ndb: &Ndb, txn: &Transaction, note: &Note, link_base: &str) -> String {
+pub(crate) fn note_body_html(
+    ndb: &Ndb,
+    txn: &Transaction,
+    config: &Config,
+    note: &Note,
+    link_base: &str,
+) -> String {
     let mut body_buf = Vec::new();
     match note
         .key()
         .and_then(|nk| ndb.get_blocks_by_key(txn, nk).ok())
     {
-        Some(blocks) => render_note_content(&mut body_buf, note, &blocks, ndb, txn, link_base),
+        Some(blocks) => {
+            render_note_content(&mut body_buf, note, &blocks, ndb, txn, config, link_base)
+        }
         None => {
             let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
         }
@@ -3327,10 +3395,10 @@ fn build_feed_item_html(
     let time_html = html_escape::encode_text(&time_str).into_owned();
 
     let reply_html = feed_reply_html(&app.ndb, txn, note, base_url);
-    let note_body = note_body_html(&app.ndb, txn, note, "");
+    let note_body = note_body_html(&app.ndb, txn, &app.config, note, "");
 
     let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
-    let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
+    let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &app.config, &quote_refs);
     let stats_html = build_note_stats_html(&app.ndb, txn, note, true);
 
     let note_href =
@@ -3435,7 +3503,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=23" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=24" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3463,6 +3531,29 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
         .header(header::CONTENT_TYPE, "text/html")
         .status(StatusCode::OK)
         .body(Full::new(Bytes::from(page)))?)
+}
+
+/// Whether this site may serve a page for what `nip19` names, and so
+/// whether a page may link to it: the router and every link to a note or
+/// profile ask the same question. Anything may be served, unless
+/// `--owner-only` is set: then only the owner's profile and posts
+/// ([`Config::serves_profile`], [`Config::serves_note`]), and a note has to
+/// be in nostrdb to be known as one of those.
+pub fn serves_nip19(config: &Config, ndb: &Ndb, txn: &Transaction, nip19: &Nip19) -> bool {
+    if !config.owner_only {
+        return true;
+    }
+    match nip19 {
+        Nip19::Pubkey(pk) => config.serves_profile(&pk.to_bytes()),
+        Nip19::Profile(profile) => config.serves_profile(&profile.public_key.to_bytes()),
+        _ => match render::get_render_data(ndb, txn, nip19) {
+            Ok(RenderData::Note(note_rd)) => note_rd
+                .note_rd
+                .lookup(txn, ndb)
+                .is_ok_and(|note| config.serves_note(&note)),
+            _ => false,
+        },
+    }
 }
 
 /// The canonical URL of a stored note: its permalink when the author is an
@@ -3721,7 +3812,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=23" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=24" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />
@@ -3789,7 +3880,21 @@ fn gateway_note_body(main_content: &str, bech32: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Mode;
     use crate::test_ndb::{build_note, ingest, temp_ndb};
+
+    /// A gateway's config: every note and profile has a page to link to.
+    fn gateway_config() -> Config {
+        Config {
+            mode: Mode::Gateway,
+            base_url: "https://example.com".to_string(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db_dir: ".".into(),
+            relays: vec![],
+            users: vec![],
+            owner_only: false,
+        }
+    }
 
     /// `nostr:` mentions in an about link like a note's: a known profile by
     /// name even when glued to an emoji, an unknown one abbreviated, and
@@ -3817,7 +3922,7 @@ mod tests {
 
         let about = format!("I <3 zaps\n💍nostr:{alice_npub}\nsee nostr:{bob_npub}, or nostr:nope");
         let txn = Transaction::new(&ndb).unwrap();
-        let html = about_html(&ndb, &txn, &about);
+        let html = about_html(&ndb, &txn, &gateway_config(), &about);
 
         assert_eq!(
             html,
@@ -3856,7 +3961,7 @@ mod tests {
         let txn = Transaction::new(&ndb).unwrap();
         let stored = ndb.get_note_by_id(&txn, post.id()).unwrap();
         assert_eq!(
-            note_body_html(&ndb, &txn, &stored, ""),
+            note_body_html(&ndb, &txn, &gateway_config(), &stored, ""),
             format!(
                 r#"thanks <a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a>!"#
             )

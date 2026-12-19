@@ -48,6 +48,12 @@ notecrumbs --mode personal \
 - `--db-dir` is where nostrdb keeps its data. It is created if missing.
 - Personal mode **never fetches on request.** A note or profile that sync has
   not stored is a 404.
+- `--owner-only` serves the owner's posts and nothing else. Other people's
+  notes and profiles get no page, and neither do the owner's replies. Posts
+  still show what they quote and mention, as text that leads nowhere, and
+  the replies under a post are left out. Use it for a site that is only
+  yours, or one you save as static files: every link then stays on your own
+  posts.
 
 ### gateway: damus.io, with indexed users
 

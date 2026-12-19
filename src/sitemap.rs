@@ -357,6 +357,7 @@ mod tests {
             db_dir: "target/test-dbs".into(),
             relays: vec![],
             users,
+            owner_only: false,
         }
     }
 

@@ -120,16 +120,28 @@ pub fn newest_posts<'a>(
     posts
 }
 
-/// Whether a note of the index's kinds belongs on the index: a kind-1 that
-/// isn't a reply, or the newest version of an article with a `d` tag.
-fn is_listed(ndb: &Ndb, txn: &Transaction, note: &Note) -> bool {
+/// Whether `note` is a post: a kind-1 that isn't a reply, or an article.
+/// Posts are what an index is made of, and all that `--owner-only` serves.
+pub fn is_post(note: &Note) -> bool {
     match u64::from(note.kind()) {
         KIND_NOTE => !NoteReply::new(note.tags()).is_reply(),
+        KIND_ARTICLE => true,
+        _ => false,
+    }
+}
+
+/// Whether a note of the index's kinds belongs on the index: a post that,
+/// if it is an article, has a `d` tag and is its newest version.
+fn is_listed(ndb: &Ndb, txn: &Transaction, note: &Note) -> bool {
+    if !is_post(note) {
+        return false;
+    }
+    match u64::from(note.kind()) {
         KIND_ARTICLE => match d_tag(note) {
             Some(d) => !has_newer_version(ndb, txn, note, d),
             None => false,
         },
-        _ => false,
+        _ => true,
     }
 }
 

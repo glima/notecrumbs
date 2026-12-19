@@ -167,7 +167,13 @@ fn entry(app: &Notecrumbs, txn: &Transaction, note: &Note) -> Entry {
             published: note.created_at(),
             updated: note.created_at(),
             summary: None,
-            content_html: html::note_body_html(&app.ndb, txn, note, &app.config.base_url),
+            content_html: html::note_body_html(
+                &app.ndb,
+                txn,
+                &app.config,
+                note,
+                &app.config.base_url,
+            ),
             image: None,
         }
     }
