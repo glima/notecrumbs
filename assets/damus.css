@@ -528,6 +528,8 @@ a:hover {
   transition: border-color 160ms ease;
   text-decoration: none;
   display: block;
+  /* A long word or URL wraps instead of running out of the card. */
+  overflow-wrap: anywhere;
 }
 
 /* Only a quote that is a link: one with no page to lead to is a `div`. */
@@ -694,6 +696,31 @@ a.damus-embedded-quote:hover {
   color: var(--damus-text);
   font-size: 0.9rem;
   line-height: 1.5;
+}
+
+/* A quoted note's images. One is shown whole, up to a height; several
+   become a row of equal tiles that wraps. */
+.damus-embedded-quote-media {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.damus-embedded-quote-media img {
+  flex: 1 1 9rem;
+  min-width: 0;
+  height: 9rem;
+  object-fit: cover;
+  border-radius: 12px;
+}
+
+.damus-embedded-quote-media img:only-child {
+  flex: 0 1 auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 20rem;
 }
 
 .damus-embedded-quote-highlight {

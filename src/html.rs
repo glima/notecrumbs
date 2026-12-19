@@ -963,6 +963,36 @@ fn build_quote_link(quote_ref: &QuoteRef) -> String {
     "#".to_string()
 }
 
+/// A quoted note's content as its card shows it: the text with the image
+/// URLs taken out, and those URLs in order, to show as images. A note
+/// nostrdb has no parsed blocks for is all text.
+fn quote_text_and_images(ndb: &Ndb, txn: &Transaction, note: &Note) -> (String, Vec<String>) {
+    let content = note.content();
+    let Some(blocks) = note.key().and_then(|k| ndb.get_blocks_by_key(txn, k).ok()) else {
+        return (content.to_string(), Vec::new());
+    };
+
+    let mut text = String::new();
+    let mut images = Vec::new();
+    // Blocks come in content order, so each URL is found past the last one.
+    let mut rest = content;
+    for block in blocks.iter(note) {
+        let url = block.as_str();
+        if block.blocktype() != BlockType::Url || !is_image(url) {
+            continue;
+        }
+        let Some(at) = rest.find(url) else {
+            continue;
+        };
+        text.push_str(&rest[..at]);
+        rest = &rest[at + url.len()..];
+        images.push(url.to_string());
+    }
+    text.push_str(rest);
+
+    (text.trim().to_string(), images)
+}
+
 /// Builds embedded quote HTML for referenced events. A quoted note this site
 /// has a page for ([`Config::serves_note`]) is a link to it; any other is
 /// shown the same, but leads nowhere.
@@ -1077,6 +1107,7 @@ fn build_embedded_quotes_html(
             .unwrap_or_default();
 
         // For articles, we use a special card layout with image, title, summary, word count
+        let mut images = Vec::new();
         let (content_preview, is_truncated, type_indicator, content_class, article_card) =
             match quoted_note.kind() {
                 // For articles, extract metadata and build card layout
@@ -1164,9 +1195,10 @@ fn build_embedded_quotes_html(
                     )
                 }
                 _ => {
-                    let full_content = quoted_note.content();
-                    let content = abbreviate(full_content, 280);
-                    let truncated = content.len() < full_content.len();
+                    let (text, urls) = quote_text_and_images(ndb, txn, &quoted_note);
+                    images = urls;
+                    let content = abbreviate(&text, 280);
+                    let truncated = content.len() < text.len();
                     (content.to_string(), truncated, "", "", None)
                 }
             };
@@ -1189,12 +1221,29 @@ fn build_embedded_quotes_html(
                 (true, None) => "…",
                 (false, _) => "",
             };
-            format!(
-                r#"<div class="damus-embedded-quote-content{class}">{content}{showmore}</div>"#,
-                class = content_class,
-                content = content_html,
-                showmore = show_more
-            )
+            // A note that is only images has no text to show.
+            let text_html = if content_html.is_empty() && !images.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="damus-embedded-quote-content{content_class}">{content_html}{show_more}</div>"#
+                )
+            };
+            let media_html = if images.is_empty() {
+                String::new()
+            } else {
+                let imgs: String = images
+                    .iter()
+                    .map(|url| {
+                        format!(
+                            r#"<img src="{}" alt="" loading="lazy" />"#,
+                            html_escape::encode_double_quoted_attribute(url)
+                        )
+                    })
+                    .collect();
+                format!(r#"<div class="damus-embedded-quote-media">{imgs}</div>"#)
+            };
+            format!("{text_html}{media_html}")
         };
 
         let (open_tag, close_tag) = match &link {
@@ -2444,7 +2493,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=24\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=25\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -3503,7 +3552,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=24" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=25" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3812,7 +3861,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=24" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=25" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />
@@ -3997,6 +4046,56 @@ mod tests {
         };
         assert_eq!(*id, quoted_id);
         assert_eq!(*relays, [tag_relay, mention_relay]);
+    }
+
+    /// A quote card shows the quoted note's images as images, in order, and
+    /// the rest of its text without their URLs. Other links stay text.
+    #[tokio::test]
+    async fn quote_cards_show_images() {
+        let ndb = temp_ndb("quote-card-images");
+        let with_text = build_note(
+            &[7u8; 32],
+            1,
+            "look https://example.com/a.jpg and\nhttps://example.com/b.png?x=1&y=2 at https://example.com/page",
+            1_700_000_000,
+            &[],
+        );
+        let only_image = build_note(
+            &[7u8; 32],
+            1,
+            "https://example.com/c.webp",
+            1_700_000_001,
+            &[],
+        );
+        ingest(&ndb, &[with_text.clone(), only_image.clone()]).await;
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let card = |note: &Note| {
+            let quote = QuoteRef::Event {
+                id: *note.id(),
+                bech32: None,
+                relays: vec![],
+            };
+            build_embedded_quotes_html(&ndb, &txn, &gateway_config(), &[quote])
+        };
+
+        let html = card(&with_text);
+        assert!(
+            html.contains(
+                r#"<div class="damus-embedded-quote-content">look  and  at https://example.com/page</div><div class="damus-embedded-quote-media"><img src="https://example.com/a.jpg" alt="" loading="lazy" /><img src="https://example.com/b.png?x=1&amp;y=2" alt="" loading="lazy" /></div>"#
+            ),
+            "{html}"
+        );
+
+        // Nothing but an image: no empty text above it.
+        let html = card(&only_image);
+        assert!(!html.contains("damus-embedded-quote-content"), "{html}");
+        assert!(
+            html.contains(
+                r#"<div class="damus-embedded-quote-media"><img src="https://example.com/c.webp" alt="" loading="lazy" /></div>"#
+            ),
+            "{html}"
+        );
     }
 
     /// A NIP-05 links home only when its domain is a plain hostname.
