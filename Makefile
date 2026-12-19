@@ -5,6 +5,7 @@
 #
 #   make test ARGS=permalink
 #   make run ARGS='--mode personal --npub npub1...'
+#   NOTECRUMBS_NPUB=npub1... make run-owner-only
 
 name := notecrumbs
 
@@ -18,10 +19,23 @@ bindir ?= $(prefix)/bin
 cargo-target-dir := $(or $(CARGO_TARGET_DIR),target)
 bin-dst := $(DESTDIR)$(bindir)/$(name)
 
+# Where the personal-mode targets listen. It is also the origin their pages
+# link to, so that links lead back to the local server.
+bind ?= 127.0.0.1:3000
+
+# The owner comes from the environment, where notecrumbs reads it itself.
+require-npub = @test -n "$$NOTECRUMBS_NPUB" || { \
+	echo "$@: set NOTECRUMBS_NPUB to the owner's npub or hex pubkey:" >&2; \
+	echo "  NOTECRUMBS_NPUB=npub1... make $@" >&2; \
+	exit 1; }
+
+run-personal-mode = env RUST_BACKTRACE=full $(CARGO) run --release -- \
+	--mode personal --bind $(bind) --base-url http://$(bind)
+
 .DEFAULT_GOAL := build-release
 
 .PHONY: help clean build-debug build-release check fmt test test-verbose \
-	run run-debug install install-debug uninstall
+	run run-debug run-personal run-owner-only install install-debug uninstall
 
 help: ## Lists the targets
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  %-15s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -62,6 +76,17 @@ run: ## Runs the release build, with ARGS as its flags
 
 run-debug: ## Runs the debug build, with ARGS as its flags
 	env RUST_BACKTRACE=full $(CARGO) run -- $(ARGS)
+
+# Both sync from relays into nostrdb in NOTECRUMBS_DB_DIR (this directory if
+# unset) and serve at http://$(bind). ARGS adds flags; another port is
+# `make run-personal bind=127.0.0.1:8080`.
+run-personal: ## Runs NOTECRUMBS_NPUB's site locally: their posts and all that sync stored
+	$(require-npub)
+	$(run-personal-mode) $(ARGS)
+
+run-owner-only: ## Runs NOTECRUMBS_NPUB's site locally with --owner-only: their posts alone
+	$(require-npub)
+	$(run-personal-mode) --owner-only $(ARGS)
 
 # The install targets don't build, so they can run under sudo without cargo.
 # Fonts and images are compiled into the binary; it is all there is to install.
